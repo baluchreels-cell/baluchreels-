@@ -1,0 +1,8 @@
+MAIN_CHANNEL=@baluchreels
+CHANNEL_LINK=https://t.me/baluchreels
+ADMINS=YOUR_NUMERIC_ID
+DB_PATH=/data/baluch.db
+JOIN_LOG_CHAT=
+DOWNLOAD_LOG_CHAT=
+TIMEZONE=Asia/Tehran
+CODE_PREFIX=br
