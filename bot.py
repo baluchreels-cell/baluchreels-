@@ -64,6 +64,7 @@ MAIN_CHANNEL = _chat_ref(os.environ.get("MAIN_CHANNEL", ""))
 ENV_ADMINS = {int(x) for x in re.findall(r"-?\d+", os.environ.get("ADMINS", ""))}
 ENV_JOIN_LOG = _chat_ref(os.environ.get("JOIN_LOG_CHAT", ""))
 ENV_DL_LOG = _chat_ref(os.environ.get("DOWNLOAD_LOG_CHAT", ""))
+ENV_BACKUP = _chat_ref(os.environ.get("BACKUP_CHAT", ""))
 CHANNEL_NAME = os.environ.get("CHANNEL_NAME", "𓆩 𝐁𝐚𝐥𝐮𝐜𝐡 𝐑𝐞𝐞𝐥𝐬 𓆪")
 CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tehran"))
@@ -120,10 +121,12 @@ CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vip(user_id INTEGER PRIMARY KEY, note TEXT, all_ch INTEGER DEFAULT 1, added_at INTEGER);
 CREATE TABLE IF NOT EXISTS vip_ch(user_id INTEGER, ch_id INTEGER, PRIMARY KEY(user_id, ch_id));
 """)
-try:
-    db.execute("ALTER TABLE songs ADD COLUMN ai INTEGER")
-except sqlite3.OperationalError:
-    pass
+for _alter in ("ALTER TABLE songs ADD COLUMN ai INTEGER", "ALTER TABLE posts ADD COLUMN mode TEXT",
+               "ALTER TABLE songs ADD COLUMN backed INTEGER DEFAULT 0"):
+    try:
+        db.execute(_alter)
+    except sqlite3.OperationalError:
+        pass
 
 
 def q(sql, *a):
@@ -141,7 +144,7 @@ def ex(sql, *a):
 DEFAULTS = {"force_on": "1", "rotate_every": "2", "post_counter": "0", "protect": "0",
             "attach_mode": "all", "attach_idx": "0", "attach_ttl": "0",
             "spam_limit": str(SPAM_LIMIT), "base_ai": "0", "base_normal": "0",
-            "lc_code": "", "lc_posts": "0"}
+            "lc_code": "", "lc_posts": "0", "dl_mode": "both"}
 
 
 def gs(key, default=None):
@@ -238,6 +241,11 @@ def join_log_chat():
     return int(v) if v else ENV_JOIN_LOG
 
 
+def backup_chat():
+    v = gs("backup_chat")
+    return int(v) if v else ENV_BACKUP
+
+
 def dl_log_chat():
     v = gs("dl_log")
     return int(v) if v else ENV_DL_LOG
@@ -292,12 +300,31 @@ def post_caption(title, artist, code, links=None):
     return "\n\n".join(parts)
 
 
+MODES = ["both", "link", "button"]
+MODE_NAMES_DL = {"both": "🔗 متن لینک‌دار + 🔘 دکمه", "link": "🔗 فقط متن لینک‌دار", "button": "🔘 فقط دکمه"}
+
+
+def post_mode(p):
+    m = (p["mode"] if p and "mode" in p.keys() else None) or gs("dl_mode", "both")
+    return m if m in MODES else "both"
+
+
 def post_links(post_id):
     p = q1("SELECT * FROM posts WHERE id=?", post_id)
-    if not p or not p["button_on"]:
+    if not p or not p["button_on"] or post_mode(p) == "button":
         return []
     return [(s_["label"], song_url(s_["id"])) for s_ in
             q("SELECT * FROM songs WHERE post_id=? ORDER BY pos,id", post_id)]
+
+
+def download_markup(labels_urls, color_idx):
+    """دکمه‌های رنگی زیر پست؛ تا ۳ دکمه کنار هم، بیشتر زیر هم."""
+    n = len(labels_urls)
+    if not n:
+        return None
+    btns = [B(link_text(lb, i, n).replace(" 🤍", "").replace("بفرما، ", "⬇️ "), url=u,
+              style=STYLE_CYCLE[(color_idx + i) % 3]) for i, (lb, u) in enumerate(labels_urls)]
+    return kb(btns) if n <= 3 else kb(*[[b_] for b_ in btns])
 
 
 def song_url(song_id):
@@ -333,7 +360,11 @@ async def send_media(bot, chat_id, mt, fid, caption, markup=None):
 
 
 def post_markup(post_id):
-    return None  # در این کانال زیر پست دکمه‌ای نیست؛ لینک داخل کپشن است
+    p = q1("SELECT * FROM posts WHERE id=?", post_id)
+    if not p or not p["button_on"] or post_mode(p) == "link":
+        return None
+    songs = q("SELECT * FROM songs WHERE post_id=? ORDER BY pos,id", post_id)
+    return download_markup([(s_["label"], song_url(s_["id"])) for s_ in songs], p["color_idx"] or 0)
 
 
 def post_url(post_id):
@@ -375,6 +406,7 @@ async def publish_post(bot, post_id):
             log.exception("publish failed")
             errors.append(f"{chat_id}: {e}")
     ex("UPDATE posts SET status='published' WHERE id=?", post_id)
+    await safe_backup(bot, post_id)
     return errors
 
 
@@ -873,7 +905,8 @@ def home_kb():
         [B("⚡ پست سریع", "p:quick", style="success")],
         [B("🟢 ساخت پست کامل", "p:new", style="primary"), B("⭐ کاربران معاف", "p:vip", style="primary")],
         [B("🎵 آهنگ‌ها", "p:list:0", style="primary"), B("📊 آمار", "p:stats", style="primary")],
-        [B("📎 پیام پیوست", "p:attach", style="primary"), B("📣 پیام همگانی", "p:bc", style="primary")],
+        [B("✂️ برش و ویس", "p:cut", style="primary"), B("📎 پیام پیوست", "p:attach", style="primary")],
+        [B("📣 پیام همگانی", "p:bc", style="primary"), B("💾 بکاپ", "p:bk", style="primary")],
         [B("📢 عضویت اجباری", "p:fj", style="primary"), B("📡 کانال‌های مدیریت‌شده", "p:mc", style="primary")],
         [B("🚫 بلاک‌لیست", "p:bl", style="danger"), B("🕒 زمان‌بندی", "p:sc", style="primary")],
         [B("⚙️ تنظیمات", "p:set", style="primary")])
@@ -1093,9 +1126,10 @@ async def np_review(target, state, bot):
     chat_id = target.message.chat.id if isinstance(target, CallbackQuery) else target.chat.id
     if isinstance(target, CallbackQuery):
         await target.answer()
-    links = [(v["label"], song_url(0)) for v in d["versions"]] if d["button_on"] and d["versions"] else []
-    cap = post_caption(d["title"], d["artist"], d["code"], links)
-    markup = None
+    mode = gs("dl_mode", "both")
+    pairs = [(v["label"], song_url(0)) for v in d["versions"]] if d["button_on"] and d["versions"] else []
+    cap = post_caption(d["title"], d["artist"], d["code"], pairs if mode != "button" else [])
+    markup = download_markup(pairs, peek_color()) if pairs and mode != "link" else None
     try:
         await send_media(bot, chat_id, d["media_type"], d["media_id"], cap, markup)
     except Exception as e:
@@ -1205,12 +1239,14 @@ def post_panel(post_id):
     total = sum(s["downloads"] for s in songs)
     text = (f"🎵 <b>{esc(p['title'])}</b> — {esc(p['artist'] or '')}\n"
             f"کد: {esc(p['code'] or '')}\n"
-            f"دکمه‌ی دانلود: {'🟢 روشن' if p['button_on'] else '🔴 خاموش'}\n"
+            f"دانلود: {'🟢 روشن' if p['button_on'] else '🔴 خاموش'} | شکل: {MODE_NAMES_DL[post_mode(p)]}\n"
             f"نسخه‌ها: {len(songs)} | کل دانلود: {total}\n"
             f"وضعیت: {p['status']}")
     return text, kb(
         [B("✏️ عنوان", f"pe:{post_id}:title"), B("✏️ خواننده", f"pe:{post_id}:artist"), B("✏️ کد", f"pe:{post_id}:code")],
-        [B("🔘 روشن/خاموش دکمه", f"pb:{post_id}", style="primary"), B("🎧 نسخه‌ها", f"pv:{post_id}", style="primary")],
+        [B("🔘 روشن/خاموش دانلود", f"pb:{post_id}", style="primary"), B("🎧 نسخه‌ها", f"pv:{post_id}", style="primary")],
+        [B("🔀 شکل دانلود (لینک / دکمه / هر دو)", f"pm:{post_id}", style="primary")],
+        [B("💾 بکاپ این پست", f"pbk:{post_id}", style="success")],
         [B("🗑 حذف پست", f"pd:{post_id}", style="danger")],
         [B("↩️ لیست", "p:list:0")])
 
@@ -1258,6 +1294,20 @@ async def pb_toggle(cb: CallbackQuery, bot: Bot):
         await cb.answer("اول از «نسخه‌ها» یک آهنگ اضافه کنید.", show_alert=True)
         return
     ex("UPDATE posts SET button_on=? WHERE id=?", 0 if p["button_on"] else 1, pid)
+    await refresh_post(bot, pid)
+    text, markup = post_panel(pid)
+    await show(cb, text, markup)
+
+
+@admin.callback_query(F.data.startswith("pm:"))
+async def pm_cycle(cb: CallbackQuery, bot: Bot):
+    pid = int(cb.data[3:])
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    if not p:
+        await cb.answer()
+        return
+    nxt = MODES[(MODES.index(post_mode(p)) + 1) % len(MODES)]
+    ex("UPDATE posts SET mode=? WHERE id=?", nxt, pid)
     await refresh_post(bot, pid)
     text, markup = post_panel(pid)
     await show(cb, text, markup)
@@ -1333,6 +1383,7 @@ async def pv_file(m: Message, state: FSMContext, bot: Bot):
         n, sid = add_version(d["pid"], info, "")
         await state.clear()
         await refresh_post(bot, d["pid"])
+        await safe_backup(bot, d["pid"])
         await m.answer(f"✅ نسخه {n} اضافه شد و لینکش به پست آمد.",
                        reply_markup=quick_after_kb(d["pid"], n))
         return
@@ -1348,6 +1399,7 @@ async def pv_finish(target, state, bot, label):
     n, sid = add_version(pid, d["info"], label)
     await state.clear()
     await refresh_post(bot, pid)
+    await safe_backup(bot, pid)
     text, markup = post_panel(pid)
     await bot.send_message(chat, "✅ نسخه اضافه شد.\n\n" + text, reply_markup=markup)
 
@@ -1422,6 +1474,238 @@ async def lc_in(m: Message, state: FSMContext):
     ss("lc_posts", q1("SELECT COUNT(*) c FROM posts WHERE status!='deleted'")["c"])
     await state.clear()
     await m.answer(f"✅ آخرین کد: <b>{esc(m.text.strip())}</b>", reply_markup=kb(HOME_ROW))
+
+
+# ───────────────────────────── بکاپ ─────────────────────────────
+
+class BK(StatesGroup):
+    dest = State()
+
+
+async def send_by_type(bot, chat_id, ftype, fid, caption=None):
+    kw = {"caption": caption} if caption else {}
+    if ftype == "voice":
+        return await bot.send_voice(chat_id, fid, **kw)
+    if ftype == "document":
+        return await bot.send_document(chat_id, fid, **kw)
+    if ftype == "video":
+        return await bot.send_video(chat_id, fid, **kw)
+    return await bot.send_audio(chat_id, fid, **kw)
+
+
+def backup_caption(p, s_):
+    head = f"{p['artist']} — {p['title']}" if p["artist"] else p["title"]
+    if s_["label"]:
+        head += f" · {s_['label']}"
+    return f"{esc(head)}\nکد  {esc(p['code'] or '')}"
+
+
+async def backup_post(bot, pid, force=False):
+    """آهنگ(های) کامل با کپشن، زیرش ویس پیش‌نمایش بدون کپشن، بعد پیام جداکننده.
+    فایل‌ها فقط با شناسه‌ی تلگرام فرستاده می‌شوند؛ چیزی روی هاست دانلود نمی‌شود."""
+    chat = backup_chat()
+    if not chat:
+        return 0
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    if not p or p["status"] == "deleted":
+        return 0
+    if force:
+        ex("UPDATE songs SET backed=0 WHERE post_id=?", pid)
+    songs = q("SELECT * FROM songs WHERE post_id=? AND COALESCE(backed,0)=0 ORDER BY pos,id", pid)
+    if not songs:
+        return 0
+    first = not q1("SELECT 1 FROM songs WHERE post_id=? AND backed=1", pid)
+    for s_ in songs:
+        await send_by_type(bot, chat, s_["file_type"], s_["file_id"], backup_caption(p, s_))
+        ex("UPDATE songs SET backed=1 WHERE id=?", s_["id"])
+    if first:
+        await send_media(bot, chat, p["media_type"], p["media_id"], None)
+    await bot.send_message(chat, f'<a href="{CHANNEL_LINK}">{CHANNEL_NAME}</a>', disable_notification=True)
+    return len(songs)
+
+
+async def safe_backup(bot, pid):
+    try:
+        await backup_post(bot, pid)
+    except Exception as e:
+        log.exception("backup failed")
+        await notify_admins(bot, f"⚠️ بکاپ پست ناموفق بود (کد: {esc(str(q1('SELECT code FROM posts WHERE id=?', pid)['code']))}).\n"
+                                 f"مطمئن شوید ربات در کانال بکاپ ادمین است.\n{esc(str(e))}")
+
+
+async def send_db_backup(bot, chat_id):
+    """نسخه‌ی سبک دیتابیس (تنظیمات، کاربران، بلاک، معافان...)؛ فایل موقت بلافاصله پاک می‌شود."""
+    fd, tmp = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        dst = sqlite3.connect(tmp)
+        db.backup(dst)
+        dst.close()
+        with open(tmp, "rb") as f:
+            data = f.read()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    name = f"baluch-settings-{datetime.now(TZ).strftime('%Y-%m-%d')}.db"
+    await bot.send_document(chat_id, BufferedInputFile(data, filename=name),
+                            caption=f"💾 بکاپ تنظیمات و کاربران\n{fmt_ts()}")
+
+
+async def db_backup_loop(bot):
+    while True:
+        try:
+            today = datetime.now(TZ).strftime("%Y-%m-%d")
+            if gs("db_bk_day", "") != today and gs("db_bk_on", "1") == "1":
+                ids = sorted(all_admin_ids())
+                if ids:
+                    await send_db_backup(bot, ids[0])
+                    ss("db_bk_day", today)
+        except Exception:
+            log.exception("db backup failed")
+        await asyncio.sleep(3600)
+
+
+def backup_panel():
+    chat = backup_chat()
+    total = q1("SELECT COUNT(*) c FROM songs s JOIN posts p ON p.id=s.post_id WHERE p.status!='deleted'")["c"]
+    done = q1("SELECT COUNT(*) c FROM songs s JOIN posts p ON p.id=s.post_id "
+              "WHERE p.status!='deleted' AND s.backed=1")["c"]
+    text = (f"💾 <b>بکاپ</b>\n━━━━━━━━━━━━━━\n"
+            f"کانال بکاپ: <code>{chat or 'تنظیم نشده'}</code>\n"
+            f"آهنگ‌های بکاپ‌شده: {done} از {total}\n"
+            f"بکاپ خودکار بعد از هر انتشار: {'🟢 روشن' if chat else '🔴 (اول مقصد را تنظیم کنید)'}\n"
+            f"فایل تنظیمات (روزانه به پیوی شما): {'🟢 روشن' if gs('db_bk_on', '1') == '1' else '🔴 خاموش'}\n\n"
+            "بکاپ یک کد: <code>/backup br014</code>")
+    return text, kb(
+        [B("📍 تنظیم کانال بکاپ", "bk:dest", style="primary")],
+        [B(f"💾 بکاپ بکاپ‌نشده‌ها ({total - done})", "bk:all", style="success")],
+        [B("📤 فایل تنظیمات الان", "bk:db", style="primary"),
+         B("🔁 روزانه روشن/خاموش", "bk:dbt", style="primary")],
+        HOME_ROW)
+
+
+@admin.callback_query(F.data == "p:bk")
+async def p_bk(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    t, m = backup_panel()
+    await show(cb, t, m)
+
+
+@admin.callback_query(F.data == "bk:dest")
+async def bk_dest(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(BK.dest)
+    await show(cb, "کانال بکاپ (خصوصی) را بساز، ربات را <b>ادمین</b> آن کن، بعد یکی از این‌ها:\n"
+                   "• یک پیام از آن کانال را برای من فوروارد کن\n"
+                   "• یا آیدی عددی‌اش را بنویس (مثل <code>-1001234567890</code>)\n"
+                   "• یا «من» را بنویس تا بکاپ به همین چت خصوصی بیاید", CANCEL_KB)
+
+
+@admin.message(BK.dest)
+async def bk_dest_in(m: Message, bot: Bot, state: FSMContext):
+    cid = None
+    fo = getattr(m, "forward_origin", None)
+    ch = getattr(fo, "chat", None) if fo else None
+    if ch:
+        cid = ch.id
+    elif getattr(m, "forward_from_chat", None):
+        cid = m.forward_from_chat.id
+    elif m.text and m.text.strip() in ("من", "me"):
+        cid = m.chat.id
+    elif m.text and re.fullmatch(r"-?\d{5,}", m.text.strip().translate(FA_DIGITS)):
+        cid = int(m.text.strip().translate(FA_DIGITS))
+    if not cid:
+        await m.answer("چیزی پیدا نشد. یک پیام از کانال فوروارد کن یا آیدی عددی بنویس.", reply_markup=CANCEL_KB)
+        return
+    try:
+        await bot.send_message(cid, "✅ این‌جا کانال بکاپ است.")
+    except Exception as e:
+        await m.answer(f"نتوانستم داخلش پیام بفرستم. ربات را ادمین کن و دوباره امتحان کن.\n{esc(str(e))}",
+                       reply_markup=CANCEL_KB)
+        return
+    ss("backup_chat", cid)
+    await state.clear()
+    t, mk = backup_panel()
+    await m.answer("✅ مقصد بکاپ تنظیم شد.\n\n" + t, reply_markup=mk)
+
+
+async def run_backup_all(bot, chat_id):
+    posts = q("SELECT DISTINCT p.id FROM posts p JOIN songs s ON s.post_id=p.id "
+              "WHERE p.status!='deleted' AND COALESCE(s.backed,0)=0 ORDER BY p.id")
+    n = 0
+    for r in posts:
+        try:
+            n += await backup_post(bot, r["id"])
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 1)
+            n += await backup_post(bot, r["id"])
+        except Exception as e:
+            await bot.send_message(chat_id, f"⚠️ خطا: {esc(str(e))}")
+            return n
+        await asyncio.sleep(1.2)
+    return n
+
+
+@admin.callback_query(F.data == "bk:all")
+async def bk_all(cb: CallbackQuery, bot: Bot):
+    if not backup_chat():
+        await cb.answer("اول کانال بکاپ را تنظیم کن.", show_alert=True)
+        return
+    await cb.answer("در حال بکاپ...")
+    n = await run_backup_all(bot, cb.message.chat.id)
+    t, m = backup_panel()
+    await show(cb, f"✅ {n} آهنگ بکاپ شد.\n\n" + t, m)
+
+
+@admin.callback_query(F.data == "bk:db")
+async def bk_db(cb: CallbackQuery, bot: Bot):
+    await cb.answer()
+    await send_db_backup(bot, cb.message.chat.id)
+
+
+@admin.callback_query(F.data == "bk:dbt")
+async def bk_dbt(cb: CallbackQuery):
+    ss("db_bk_on", "0" if gs("db_bk_on", "1") == "1" else "1")
+    t, m = backup_panel()
+    await show(cb, t, m)
+
+
+@admin.callback_query(F.data.startswith("pbk:"))
+async def pbk_post(cb: CallbackQuery, bot: Bot):
+    pid = int(cb.data[4:])
+    if not backup_chat():
+        await cb.answer("اول از «💾 بکاپ» کانال بکاپ را تنظیم کن.", show_alert=True)
+        return
+    try:
+        n = await backup_post(bot, pid, force=True)
+    except Exception as e:
+        await cb.answer(f"خطا: {e}", show_alert=True)
+        return
+    await cb.answer(f"✅ {n} آهنگ بکاپ شد.", show_alert=True)
+
+
+@admin.message(Command("backup"))
+async def cmd_backup(m: Message, command: CommandObject, bot: Bot):
+    arg = (command.args or "").strip()
+    if not backup_chat():
+        await m.answer("اول از پنل ← 💾 بکاپ، کانال بکاپ را تنظیم کن.")
+        return
+    if arg.lower() in ("", "all", "همه"):
+        n = await run_backup_all(bot, m.chat.id)
+        await m.answer(f"✅ {n} آهنگ بکاپ شد.")
+        return
+    total = 0
+    for code in re.split(r"[\s,،]+", arg):
+        if not code:
+            continue
+        p = q1("SELECT id FROM posts WHERE lower(code)=lower(?) AND status!='deleted'", code)
+        if not p:
+            await m.answer(f"کد «{esc(code)}» پیدا نشد.")
+            continue
+        total += await backup_post(bot, p["id"], force=True)
+        await asyncio.sleep(1)
+    await m.answer(f"✅ {total} آهنگ بکاپ شد.")
 
 
 # ───────────────────────────── کاربران معاف از عضویت اجباری ─────────────────────────────
@@ -2081,6 +2365,7 @@ def set_panel():
     sp = int(gs("spam_limit", "8"))
     text = (f"⚙️ <b>تنظیمات</b>\n━━━━━━━━━━━━━━\n"
             f"عضویت اجباری: {'🟢 روشن' if gs('force_on', '1') == '1' else '🔴 خاموش'}\n"
+            f"شکل دانلود پست‌های جدید: {MODE_NAMES_DL[gs('dl_mode', 'both') if gs('dl_mode', 'both') in MODES else 'both']}\n"
             f"تغییر رنگ دکمه: هر {rot} پست\n"
             f"هشدار اسپم: {'خاموش' if sp <= 0 else f'بیش از {sp} دانلود در دقیقه'}\n"
             f"ذخیره/فوروارد آهنگ: {'🔴 بسته' if gs('protect', '0') == '1' else '🟢 آزاد'}\n"
@@ -2088,6 +2373,7 @@ def set_panel():
             f"گروه لاگ دانلود: <code>{dl_log_chat() or 'تنظیم نشده'}</code>\n"
             f"ادمین‌ها: {len(all_admin_ids())}")
     return text, kb(
+        [B(("✅ " if gs("dl_mode", "both") == m else "") + n, f"set:dlm:{m}") for m, n in MODE_NAMES_DL.items()],
         [B("🔄 عضویت اجباری", "set:fj", style="primary"), B("🔄 ذخیره/فوروارد", "set:prot", style="primary")],
         [B(("✅ " if rot == n else "") + f"رنگ هر {n}", f"set:rot:{n}") for n in (1, 2, 3, 4)],
         [B(("✅ " if sp == n else "") + (f"اسپم {n}" if n else "اسپم خاموش"), f"set:spam:{n}") for n in (5, 8, 15, 0)],
@@ -2111,6 +2397,8 @@ async def set_do(cb: CallbackQuery, state: FSMContext):
         ss("force_on", "0" if gs("force_on", "1") == "1" else "1")
     elif k == "prot":
         ss("protect", "0" if gs("protect", "0") == "1" else "1")
+    elif k == "dlm":
+        ss("dl_mode", parts[2])
     elif k == "rot":
         ss("rotate_every", parts[2])
     elif k == "spam":
@@ -2377,7 +2665,6 @@ async def run_cut(bot, chat_id, uid, info, start, end):
             data = await cut_to_voice(bot, info, start, end)
         msg = await bot.send_voice(
             chat_id, BufferedInputFile(data, filename="preview.ogg"),
-            caption=f"✂️ {fmt_sec(start)} تا {fmt_sec(end)}",
             reply_markup=kb([B("📤 استفاده در پست", "cut:use", style="success")]))
         LAST_CUT[uid] = msg.voice.file_id
         try:
@@ -2452,6 +2739,7 @@ async def setup_commands(bot):
         for aid in all_admin_ids():
             await bot.set_my_commands(
                 [BotCommand(command="panel", description="پنل مدیریت"),
+                 BotCommand(command="backup", description="بکاپ پست با کد"),
                  BotCommand(command="channel", description="ورود به کانال")],
                 scope=BotCommandScopeChat(chat_id=aid))
     except Exception as e:
@@ -2486,6 +2774,7 @@ async def main():
     dp.include_router(public)
     await setup_commands(bot)
     asyncio.create_task(scheduler(bot))
+    asyncio.create_task(db_backup_loop(bot))
     await bot.delete_webhook(drop_pending_updates=False)
     log.info("Bot @%s started. main channel: %s", me.username, G["main_title"])
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
