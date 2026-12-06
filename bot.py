@@ -70,6 +70,7 @@ CHANNEL_LINK = os.environ.get("CHANNEL_LINK", "")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Tehran"))
 DB_PATH = os.environ.get("DB_PATH", "baluch.db")
 CODE_PREFIX = os.environ.get("CODE_PREFIX", "br")
+VERSION = "2026-12-06-cut4"
 STYLES_ON = os.environ.get("BUTTON_STYLES", "1") != "0"
 SPAM_LIMIT = int(os.environ.get("SPAM_LIMIT", "8"))
 WELCOME = os.environ.get(
@@ -912,7 +913,7 @@ def home_text():
     blocked = q1("SELECT COUNT(*) c FROM users WHERE blocked=1")["c"]
     return (f"⚙️ <b>پنل مدیریت Baluch Reels</b>\n━━━━━━━━━━━━━━\n"
             f"کاربران: {users} (امروز +{new_today}) | دانلود امروز: {dl_today}\n"
-            f"پست‌ها: {posts} | بلاک‌شده: {blocked}" + last_code_line())
+            f"پست‌ها: {posts} | بلاک‌شده: {blocked}" + last_code_line() + f"\n<i>نسخه: {VERSION}</i>")
 
 
 def home_kb():
@@ -2660,30 +2661,59 @@ def range_problem(dur, start, end):
     return None
 
 
-async def probe_duration(ff, src):
-    proc = await asyncio.create_subprocess_exec(ff, "-i", src, stdout=asyncio.subprocess.DEVNULL,
-                                                stderr=asyncio.subprocess.PIPE)
-    _, err = await proc.communicate()
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", (err or b"").decode(errors="ignore"))
-    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
-
-
-async def run_ffmpeg(ff, src, out, start, dur, accurate):
-    fade = f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7"
-    enc = ["-vn", "-af", fade, "-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
-    if accurate:   # جستجوی دقیق (کندتر) برای فایل‌هایی که جستجوی سریع در آن‌ها خراب می‌شود
-        cmd = [ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur)] + enc
-    else:
-        cmd = [ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src] + enc
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
+async def _ff_stderr(ff, *args):
+    proc = await asyncio.create_subprocess_exec(ff, *args, stdout=asyncio.subprocess.DEVNULL,
                                                 stderr=asyncio.subprocess.PIPE)
     try:
         _, err = await asyncio.wait_for(proc.communicate(), timeout=180)
     except asyncio.TimeoutError:
         proc.kill()
         raise RuntimeError("برش بیش از حد طول کشید.")
-    if proc.returncode != 0 or not os.path.exists(out):
-        raise RuntimeError((err or b"").decode(errors="ignore")[-200:] or "ffmpeg ناموفق بود")
+    return proc.returncode, (err or b"").decode(errors="ignore")
+
+
+async def probe_info(ff, src):
+    _, err = await _ff_stderr(ff, "-i", src)
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+    a = re.search(r"Audio:[^\n]*", err)
+    return dur, (a.group(0)[:120] if a else "بدون جریان صوتی")
+
+
+async def probe_duration(ff, src):
+    return (await probe_info(ff, src))[0]
+
+
+async def max_volume(ff, path):
+    """بلندترین سطح صدا بر حسب dB (حدود -91 یعنی سکوت). None اگر خوانده نشد."""
+    _, err = await _ff_stderr(ff, "-i", path, "-af", "volumedetect", "-vn", "-f", "null", "-")
+    m = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", err)
+    if not m:
+        return None
+    return -99.0 if m.group(1) == "-inf" else float(m.group(1))
+
+
+def _enc_args(dur, out, fade=True):
+    af = ["-af", f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7"] if fade else []
+    return ["-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000"] + af + \
+           ["-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
+
+
+async def run_ffmpeg(ff, src, out, start, dur, mode):
+    """mode: fast (جستجوی سریع) | accurate (جستجوی دقیق) | wav (اول رمزگشایی بازه به wav، بعد Opus)."""
+    if mode == "fast":
+        rc, err = await _ff_stderr(ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src, *_enc_args(dur, out))
+    elif mode == "accurate":
+        rc, err = await _ff_stderr(ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur), *_enc_args(dur, out))
+    else:
+        wav = out + ".wav"
+        rc, err = await _ff_stderr(ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur),
+                                   "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000", wav)
+        if rc == 0 and os.path.exists(wav):
+            rc, err = await _ff_stderr(ff, "-y", "-i", wav, *_enc_args(dur, out, fade=True))
+            os.remove(wav)
+    if rc != 0 or not os.path.exists(out):
+        raise RuntimeError(err[-200:] or "ffmpeg ناموفق بود")
 
 
 async def cut_to_voice(bot, info, start, end):
@@ -2702,22 +2732,27 @@ async def cut_to_voice(bot, info, start, end):
             if attempt == 2:
                 raise RuntimeError(f"فایل کامل دانلود نشد ({os.path.getsize(src)} از {want} بایت). دوباره امتحان کن.")
         meta = info.get("duration") or 0
-        probed = await probe_duration(ff, src) or 0
-        total = max(meta, probed)
+        probed, stream = await probe_info(ff, src)
+        total = max(meta, probed or 0)
         problem = range_problem(total or None, start, end)
         if problem:
             raise RuntimeError(problem)
-        got = 0
-        for accurate in (False, True):
+        got, vol, tried = 0, None, []
+        for mode in ("fast", "accurate", "wav"):
             if os.path.exists(out):
                 os.remove(out)
-            await run_ffmpeg(ff, src, out, start, dur, accurate)
+            try:
+                await run_ffmpeg(ff, src, out, start, dur, mode)
+            except RuntimeError as e:
+                tried.append(f"{mode}: {str(e)[:60]}")
+                continue
             got = await probe_duration(ff, out) or 0
-            if got >= dur - 1.5:
+            vol = await max_volume(ff, out)
+            tried.append(f"{mode}: {got:.0f}s, {vol} dB")
+            if got >= dur - 1.5 and (vol is None or vol > -60):
                 break
-        if got and got < dur - 1.5:
-            raise RuntimeError(f"فقط {got:.0f} ثانیه از بازه خوانده شد (طول فایل طبق تلگرام {fmt_sec(meta)}، "
-                               f"طبق ffmpeg {fmt_sec(probed)}). فایل را دوباره بفرست یا نسخه‌ی دیگری از آن را امتحان کن.")
+        else:
+            raise RuntimeError("صدای معتبری در بازه پیدا نشد.\n" + " | ".join(tried) + f"\nفایل: {stream}")
         with open(out, "rb") as f:
             return f.read()
 
