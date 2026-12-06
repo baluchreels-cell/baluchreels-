@@ -285,16 +285,31 @@ def link_text(label, i, n):
     return f"بفرما، {what} 🤍"
 
 
+def fancy(text):
+    """حروف و اعداد انگلیسی کد را بولد تزئینی نشان می‌دهد؛ کد ذخیره‌شده ساده می‌ماند."""
+    out = []
+    for ch in text or "":
+        if "a" <= ch <= "z":
+            out.append(chr(0x1D41A + ord(ch) - 97))
+        elif "A" <= ch <= "Z":
+            out.append(chr(0x1D400 + ord(ch) - 65))
+        elif "0" <= ch <= "9":
+            out.append(chr(0x1D7CE + ord(ch) - 48))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def post_caption(title, artist, code, links=None):
-    """links: [(label, url)] ؛ مهربانی داخل خود لینک است و زیر پست دکمه‌ای نیست."""
-    parts = [f"<b>{esc(title)}</b>" + (f"\n<i>{esc(artist)}</i>" if artist else "")]
+    """links: [(label, url)] ؛ مهربانی داخل خود لینک است."""
+    parts = [f"♫ {esc(title)}" + (f"\n✦ {esc(artist)}" if artist else "")]
     if links:
         n = len(links)
         parts.append("\n".join(f'⬇️ <b><a href="{u}">{esc(link_text(lb, i, n))}</a></b>'
                                for i, (lb, u) in enumerate(links)))
     tail = []
     if code:
-        tail.append(f"کد  {esc(code)}")
+        tail.append(f"✦ کد  {esc(fancy(code))}")
     tail.append(f'<a href="{CHANNEL_LINK}">{CHANNEL_NAME}</a>')
     parts.append("\n".join(tail))
     return "\n\n".join(parts)
@@ -971,6 +986,7 @@ def file_info(m: Message):
     else:
         return None
     return {"file_id": o.file_id, "file_type": t, "size": o.file_size or 0,
+            "duration": getattr(o, "duration", None),
             "name": getattr(o, "file_name", None), "mime": getattr(o, "mime_type", None) or ""}
 
 
@@ -2633,6 +2649,43 @@ def fmt_sec(x):
     return f"{x // 60}:{x % 60:02d}"
 
 
+def too_long_msg(dur, start, end):
+    return (f"آهنگی که فرستادی {fmt_sec(dur)} است ولی بازه از {fmt_sec(start)} تا {fmt_sec(end)} را خواستی. "
+            f"بازه را داخل {fmt_sec(dur)} بنویس. اگر این فایل کوتاه‌شده است، نسخه‌ی کامل را بفرست.")
+
+
+def range_problem(dur, start, end):
+    if dur and (start >= dur - 1 or end > dur + 0.5):
+        return too_long_msg(dur, start, end)
+    return None
+
+
+async def probe_duration(ff, src):
+    proc = await asyncio.create_subprocess_exec(ff, "-i", src, stdout=asyncio.subprocess.DEVNULL,
+                                                stderr=asyncio.subprocess.PIPE)
+    _, err = await proc.communicate()
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", (err or b"").decode(errors="ignore"))
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
+
+
+async def run_ffmpeg(ff, src, out, start, dur, accurate):
+    fade = f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7"
+    enc = ["-vn", "-af", fade, "-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
+    if accurate:   # جستجوی دقیق (کندتر) برای فایل‌هایی که جستجوی سریع در آن‌ها خراب می‌شود
+        cmd = [ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur)] + enc
+    else:
+        cmd = [ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src] + enc
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
+                                                stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=180)
+    except asyncio.TimeoutError:
+        proc.kill()
+        raise RuntimeError("برش بیش از حد طول کشید.")
+    if proc.returncode != 0 or not os.path.exists(out):
+        raise RuntimeError((err or b"").decode(errors="ignore")[-200:] or "ffmpeg ناموفق بود")
+
+
 async def cut_to_voice(bot, info, start, end):
     ff = ffmpeg_path()
     if not ff:
@@ -2641,19 +2694,30 @@ async def cut_to_voice(bot, info, start, end):
     with tempfile.TemporaryDirectory() as td:
         src = os.path.join(td, "in")
         out = os.path.join(td, "out.ogg")
-        await bot.download(info["file_id"], destination=src, timeout=120)
-        cmd = [ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src, "-vn",
-               "-af", f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7",
-               "-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL,
-                                                    stderr=asyncio.subprocess.PIPE)
-        try:
-            _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise RuntimeError("برش بیش از حد طول کشید.")
-        if proc.returncode != 0 or not os.path.exists(out):
-            raise RuntimeError((err or b"").decode(errors="ignore")[-200:] or "ffmpeg ناموفق بود")
+        want = info.get("size") or 0
+        for attempt in (1, 2):
+            await bot.download(info["file_id"], destination=src, timeout=180)
+            if not want or os.path.getsize(src) >= want:
+                break
+            if attempt == 2:
+                raise RuntimeError(f"فایل کامل دانلود نشد ({os.path.getsize(src)} از {want} بایت). دوباره امتحان کن.")
+        meta = info.get("duration") or 0
+        probed = await probe_duration(ff, src) or 0
+        total = max(meta, probed)
+        problem = range_problem(total or None, start, end)
+        if problem:
+            raise RuntimeError(problem)
+        got = 0
+        for accurate in (False, True):
+            if os.path.exists(out):
+                os.remove(out)
+            await run_ffmpeg(ff, src, out, start, dur, accurate)
+            got = await probe_duration(ff, out) or 0
+            if got >= dur - 1.5:
+                break
+        if got and got < dur - 1.5:
+            raise RuntimeError(f"فقط {got:.0f} ثانیه از بازه خوانده شد (طول فایل طبق تلگرام {fmt_sec(meta)}، "
+                               f"طبق ffmpeg {fmt_sec(probed)}). فایل را دوباره بفرست یا نسخه‌ی دیگری از آن را امتحان کن.")
         with open(out, "rb") as f:
             return f.read()
 
@@ -2695,7 +2759,8 @@ async def cut_file(m: Message, state: FSMContext):
         return
     await state.update_data(info=info)
     await state.set_state(CUT.rng)
-    await m.answer("بازه‌ی برش را بنویسید، مثل <code>0:45-1:15</code>\nیا یکی از دکمه‌ها را بزنید.",
+    dur_txt = f" (طول آهنگ: {fmt_sec(info['duration'])})" if info.get("duration") else ""
+    await m.answer(f"بازه‌ی برش را بنویسید{dur_txt}، مثل <code>0:45-1:15</code>\nیا یکی از دکمه‌ها را بزنید.",
                    reply_markup=kb([B("⏱ ۳۰ ثانیه‌ی اول", "cut:f30"), B("⏱ ۶۰ ثانیه‌ی اول", "cut:f60")],
                                    [B("✖ لغو", "x:cancel", style="danger")]))
 
@@ -2704,7 +2769,11 @@ async def cut_file(m: Message, state: FSMContext):
 async def cut_first(cb: CallbackQuery, state: FSMContext, bot: Bot):
     d = await state.get_data()
     await cb.answer()
-    await run_cut(bot, cb.message.chat.id, cb.from_user.id, d["info"], 0, 30 if cb.data == "cut:f30" else 60)
+    end = 30 if cb.data == "cut:f30" else 60
+    dur = d["info"].get("duration")
+    if dur and dur < end:
+        end = max(1, int(dur))
+    await run_cut(bot, cb.message.chat.id, cb.from_user.id, d["info"], 0, end)
 
 
 @admin.message(CUT.rng, F.text)
@@ -2715,6 +2784,10 @@ async def cut_range(m: Message, state: FSMContext, bot: Bot):
                        reply_markup=CANCEL_KB)
         return
     d = await state.get_data()
+    problem = range_problem(d["info"].get("duration"), r[0], r[1])
+    if problem:
+        await m.answer("⚠️ " + problem, reply_markup=CANCEL_KB)
+        return
     await run_cut(bot, m.chat.id, m.from_user.id, d["info"], r[0], r[1])
 
 
