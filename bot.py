@@ -93,7 +93,7 @@ G = {"bot_id": 0, "bot_username": "", "main_id": 0, "main_title": ""}
 
 db = sqlite3.connect(DB_PATH, isolation_level=None)
 db.row_factory = sqlite3.Row
-db.executescript("""
+SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, first_name TEXT, username TEXT, joined_at INTEGER,
   active INTEGER DEFAULT 1, blocked INTEGER DEFAULT 0, block_reason TEXT, blocked_at INTEGER);
@@ -121,13 +121,21 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vip(user_id INTEGER PRIMARY KEY, note TEXT, all_ch INTEGER DEFAULT 1, added_at INTEGER);
 CREATE TABLE IF NOT EXISTS vip_ch(user_id INTEGER, ch_id INTEGER, PRIMARY KEY(user_id, ch_id));
-""")
-for _alter in ("ALTER TABLE songs ADD COLUMN ai INTEGER", "ALTER TABLE posts ADD COLUMN mode TEXT",
-               "ALTER TABLE songs ADD COLUMN backed INTEGER DEFAULT 0"):
-    try:
-        db.execute(_alter)
-    except sqlite3.OperationalError:
-        pass
+"""
+
+
+def migrate():
+    """ساخت جدول‌های ناموجود و ستون‌های تازه؛ بعد از بازیابی بکاپ قدیمی هم اجرا می‌شود."""
+    db.executescript(SCHEMA_SQL)
+    for _alter in ("ALTER TABLE songs ADD COLUMN ai INTEGER", "ALTER TABLE posts ADD COLUMN mode TEXT",
+                   "ALTER TABLE songs ADD COLUMN backed INTEGER DEFAULT 0"):
+        try:
+            db.execute(_alter)
+        except sqlite3.OperationalError:
+            pass
+
+
+migrate()
 
 
 def q(sql, *a):
@@ -423,6 +431,7 @@ async def publish_post(bot, post_id):
             errors.append(f"{chat_id}: {e}")
     ex("UPDATE posts SET status='published' WHERE id=?", post_id)
     await safe_backup(bot, post_id)
+    schedule_db_backup(bot)
     return errors
 
 
@@ -1570,6 +1579,84 @@ async def send_db_backup(bot, chat_id):
                             caption=f"💾 بکاپ تنظیمات و کاربران\n{fmt_ts()}")
 
 
+_DBK = {"task": None}
+
+
+def schedule_db_backup(bot, delay=120):
+    """بعد از هر انتشار، دو دقیقه بعد از آخرین پست، فایل تنظیمات به پیوی ادمین می‌آید."""
+    if gs("db_bk_on", "1") != "1":
+        return
+    t = _DBK.get("task")
+    if t and not t.done():
+        t.cancel()
+
+    async def later():
+        try:
+            await asyncio.sleep(delay)
+            ids = sorted(all_admin_ids())
+            if ids:
+                await send_db_backup(bot, ids[0])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("db backup after publish failed")
+
+    _DBK["task"] = asyncio.create_task(later())
+
+
+RESTORE = {}
+
+
+def restore_db_from(path):
+    """دیتابیس زنده را با فایل بکاپ جایگزین می‌کند (بعد از اعتبارسنجی)."""
+    src = sqlite3.connect(path)
+    try:
+        if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("فایل خراب است.")
+        names = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"posts", "songs", "users"} <= names:
+            raise ValueError("این فایل بکاپ این ربات نیست.")
+        src.backup(db)
+    finally:
+        src.close()
+    migrate()
+
+
+@admin.message(StateFilter(None), F.document)
+async def restore_offer(m: Message):
+    d = m.document
+    if not (d.file_name or "").lower().endswith(".db"):
+        return
+    if (d.file_size or 0) > 20 * 1024 * 1024:
+        await m.answer("حجم فایل بیشتر از ۲۰ مگابایت است.")
+        return
+    RESTORE[m.from_user.id] = d.file_id
+    await m.answer("♻️ این یک فایل بکاپ است. اگر بازیابی کنی، <b>همه‌ی اطلاعات فعلی ربات</b> "
+                   "(پست‌ها، کاربران، بلاک‌لیست، تنظیمات) با محتوای این فایل جایگزین می‌شود.",
+                   reply_markup=kb([B("♻️ بازیابی کن", "rs:yes", style="danger")], [B("✖ نه", "x:cancel")]))
+
+
+@admin.callback_query(F.data == "rs:yes")
+async def restore_do(cb: CallbackQuery, bot: Bot):
+    fid = RESTORE.pop(cb.from_user.id, None)
+    if not fid:
+        await cb.answer("فایل دوباره فرستاده شود.", show_alert=True)
+        return
+    await cb.answer("در حال بازیابی...")
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "restore.db")
+        try:
+            await bot.download(fid, destination=p, timeout=120)
+            restore_db_from(p)
+        except Exception as e:
+            await cb.message.answer(f"⚠️ بازیابی نشد: {esc(str(e))}")
+            return
+    n = q1("SELECT COUNT(*) c FROM songs")["c"]
+    await cb.message.answer(f"✅ بازیابی شد. {n} آهنگ، {q1('SELECT COUNT(*) c FROM users')['c']} کاربر.\n"
+                            "کاربران می‌توانند آهنگ‌های قبلی را دوباره دانلود کنند.",
+                            reply_markup=kb([B("⚙️ پنل", "p:home")]))
+
+
 async def db_backup_loop(bot):
     while True:
         try:
@@ -1593,7 +1680,8 @@ def backup_panel():
             f"کانال بکاپ: <code>{chat or 'تنظیم نشده'}</code>\n"
             f"آهنگ‌های بکاپ‌شده: {done} از {total}\n"
             f"بکاپ خودکار بعد از هر انتشار: {'🟢 روشن' if chat else '🔴 (اول مقصد را تنظیم کنید)'}\n"
-            f"فایل تنظیمات (روزانه به پیوی شما): {'🟢 روشن' if gs('db_bk_on', '1') == '1' else '🔴 خاموش'}\n\n"
+            f"فایل تنظیمات (۲ دقیقه بعد از هر انتشار + روزانه، به پیوی شما): {'🟢 روشن' if gs('db_bk_on', '1') == '1' else '🔴 خاموش'}\n\n"
+            "بازیابی روی سرور جدید: فایل <code>.db</code> بکاپ را برای ربات بفرست.\n"
             "بکاپ یک کد: <code>/backup br014</code>")
     return text, kb(
         [B("📍 تنظیم کانال بکاپ", "bk:dest", style="primary")],
@@ -2486,6 +2574,7 @@ class QP(StatesGroup):
     media = State()
     meta = State()
     file = State()
+    edit = State()
 
 
 class CUT(StatesGroup):
@@ -2493,12 +2582,65 @@ class CUT(StatesGroup):
     rng = State()
 
 
+_CODE_RE = re.compile(r"^[A-Za-z]{1,8}[-_]?\d{1,6}$")
+_LBL_CODE = re.compile(r"^(?:کد|code)\s*[:：=]?\s*(.+)$", re.I)
+_LBL_TITLE = re.compile(r"^(?:نام آهنگ|آهنگ|عنوان|نام|title|song)\s*[:：=]\s*(.+)$", re.I)
+_LBL_ARTIST = re.compile(r"^(?:خواننده|هنرمند|artist|singer)\s*[:：=]\s*(.+)$", re.I)
+
+
 def parse_meta(text):
-    parts = [p.strip() for p in (text or "").split("|")]
-    title = parts[0] if parts and parts[0] else None
-    artist = parts[1] if len(parts) > 1 else ""
-    code = parts[2] if len(parts) > 2 and parts[2] else None
-    return title, artist, code
+    """کپشن آزاد: هر کدام از این‌ها قبول است →
+    «نام | خواننده | کد»، یا هر مورد در یک خط، یا «کد: x»، «خواننده: x»، یا فقط نام.
+    یک واژه‌ی شبیه br014 خودش کد حساب می‌شود. خروجی: (نام، خواننده، کد)."""
+    t = (text or "").strip()
+    if not t:
+        return None, "", None
+    parts = [p.strip() for p in t.split("|")]
+    if len(parts) >= 3 and "\n" not in t:          # قالب قدیمی؛ بخش سوم هر چه باشد کد است
+        return (parts[0] or None), parts[1], (parts[2].translate(FA_DIGITS) or None)
+    items = [x.strip() for x in re.split(r"[|\n]+|\s+[—–-]\s+", t) if x.strip()]
+    title = artist = code = None
+    rest = []
+    for it in items:
+        m = _LBL_CODE.match(it)
+        if m:
+            code = m.group(1).strip()
+            continue
+        m = _LBL_TITLE.match(it)
+        if m:
+            title = m.group(1).strip()
+            continue
+        m = _LBL_ARTIST.match(it)
+        if m:
+            artist = m.group(1).strip()
+            continue
+        if code is None and len(items) > 1 and _CODE_RE.match(it.translate(FA_DIGITS)):
+            code = it
+            continue
+        rest.append(it)
+    if title is None and rest:
+        title = rest.pop(0)
+    if artist is None and rest:
+        artist = rest.pop(0)
+    return title, artist or "", (code.translate(FA_DIGITS) if code else None)
+
+
+def merge_meta(d, text):
+    """متا را با مقدارهای قبلی ادغام می‌کند: فقط چیزی که این بار نوشته شده عوض می‌شود."""
+    title, artist, code = parse_meta(text)
+    out = {}
+    if title:
+        out["title"] = title
+    if artist:
+        out["artist"] = artist
+    if code:
+        out["code"] = code
+    return out
+
+
+def meta_summary(d):
+    return (f"نام: <b>{esc(d.get('title') or '—')}</b> · خواننده: {esc(d.get('artist') or '—')} · "
+            f"کد: {esc(d.get('code') or 'خودکار')}")
 
 
 def media_of(m: Message):
@@ -2518,20 +2660,35 @@ def media_of(m: Message):
 
 
 def quick_after_kb(pid, n, sids=None):
-    return kb([B("➕ نسخه دوم" if n == 1 else "➕ نسخه بعدی", f"pq:{pid}", style="success")],
+    return kb([B("➕ نسخه دوم" if n == 1 else "➕ نسخه بعدی", f"pq:{pid}", style="success"),
+               B("✏️ ویرایش کپشن", f"pqe:{pid}", style="primary")],
               [B("🎵 مدیریت پست", f"p:post:{pid}", style="primary"), B("⚡ پست سریع", "p:quick", style="primary")],
               HOME_ROW)
 
 
-QP_HELP = ("نام آهنگ | نام خواننده | کد\n(خواننده و کد اختیاری است؛ کد را خالی بگذارید تا ربات بسازد.)")
+QP_HELP = ("نام آهنگ | نام خواننده | کد")
 
 
 @admin.callback_query(F.data == "p:quick")
 async def qp_start(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(QP.media)
-    await show(cb, "⚡ <b>پست سریع</b>" + last_code_line() + "\nفایل پیش‌نمایش (ویدیو، ویس، آهنگ یا عکس) را بفرستید و توی کپشنش بنویسید:\n"
-                   f"<code>{QP_HELP}</code>", CANCEL_KB)
+    await show(cb, "⚡ <b>پست سریع</b>" + last_code_line() + "\n"
+                   "۱) فایل پیش‌نمایش (ویدیو، ویس، ...)\n۲) آهنگ کامل\n"
+                   "کپشن را <b>هر شکلی و هر وقت</b> خواستی جدا بفرست (قبل، بین یا همراه فایل‌ها)؛ مثلاً:\n"
+                   "<code>نام آهنگ | خواننده | کد</code>\nیا هر مورد در یک خط، یا <code>کد: br014</code>. "
+                   "اگر ننویسی، نام و خواننده از خود فایل خوانده می‌شود.", CANCEL_KB)
+
+
+@admin.message(QP.media, F.text)
+async def qp_text_first(m: Message, state: FSMContext):
+    got = merge_meta(await state.get_data(), m.text)
+    if not got.get("title") and not got.get("code"):
+        await m.answer("چیزی از متن نفهمیدم. نام آهنگ را بنویس.", reply_markup=CANCEL_KB)
+        return
+    await state.update_data(**got)
+    await m.answer("✅ کپشن ثبت شد.\n" + meta_summary(await state.get_data()) + "\nحالا فایل پیش‌نمایش را بفرست.",
+                   reply_markup=CANCEL_KB)
 
 
 @admin.message(QP.media)
@@ -2540,11 +2697,12 @@ async def qp_media(m: Message, state: FSMContext):
     if not mt:
         await m.answer("ویدیو، ویس، آهنگ، عکس، گیف یا فایل بفرست 🤍", reply_markup=CANCEL_KB)
         return
-    title, artist, code = parse_meta(m.caption)
-    await state.set_data({"media_type": mt, "media_id": fid, "title": title, "artist": artist, "code": code})
+    got = merge_meta(await state.get_data(), m.caption)
+    await state.update_data(media_type=mt, media_id=fid, **got)
     await state.set_state(QP.file)
-    await m.answer("حالا آهنگ کامل را بفرستید 🎧\n(اگر کپشن ننوشتید، نام و خواننده از خود فایل خوانده می‌شود.)",
-                   reply_markup=CANCEL_KB)
+    d = await state.get_data()
+    await m.answer("حالا آهنگ کامل را بفرست 🎧\n" + meta_summary(d) +
+                   "\n(کپشن را هر وقت خواستی جدا بفرست.)", reply_markup=CANCEL_KB)
 
 
 @admin.message(QP.meta, F.text)
@@ -2558,12 +2716,25 @@ async def qp_meta(m: Message, state: FSMContext):
     await m.answer("حالا آهنگ کامل را بفرستید 🎧", reply_markup=CANCEL_KB)
 
 
+@admin.message(QP.file, F.text)
+async def qp_text_second(m: Message, state: FSMContext):
+    got = merge_meta(await state.get_data(), m.text)
+    if not got:
+        await m.answer("چیزی از متن نفهمیدم.", reply_markup=CANCEL_KB)
+        return
+    await state.update_data(**got)
+    await m.answer("✅ کپشن ثبت شد.\n" + meta_summary(await state.get_data()) + "\nآهنگ کامل را بفرست 🎧",
+                   reply_markup=CANCEL_KB)
+
+
 @admin.message(QP.file)
 async def qp_file(m: Message, state: FSMContext, bot: Bot):
     info = file_info(m)
     if not info:
         await m.answer("فایل آهنگ را بفرست (آهنگ، ویس، فایل یا ویدیو) 🤍", reply_markup=CANCEL_KB)
         return
+    if m.caption:
+        await state.update_data(**merge_meta(await state.get_data(), m.caption))
     d = await state.get_data()
     title = d.get("title")
     artist = d.get("artist") or ""
@@ -2591,6 +2762,41 @@ async def qp_file(m: Message, state: FSMContext, bot: Bot):
         return
     await wait.edit_text(f"✅ منتشر شد\n<b>{esc(title)}</b> · کد: {esc(code)}{note}",
                          reply_markup=quick_after_kb(post_id, 1))
+
+
+@admin.callback_query(F.data.startswith("pqe:"))
+async def pqe_start(cb: CallbackQuery, state: FSMContext):
+    pid = int(cb.data[4:])
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    if not p:
+        await cb.answer()
+        return
+    await state.set_state(QP.edit)
+    await state.set_data({"pid": pid})
+    await show(cb, "کپشن تازه را هر شکلی خواستی بفرست؛ فقط چیزی که بنویسی عوض می‌شود.\n"
+                   f"الان: {meta_summary(dict(p))}", CANCEL_KB)
+
+
+@admin.message(QP.edit, F.text)
+async def pqe_text(m: Message, state: FSMContext, bot: Bot):
+    d = await state.get_data()
+    pid = d["pid"]
+    got = merge_meta({}, m.text)
+    if not got:
+        await m.answer("چیزی از متن نفهمیدم.", reply_markup=CANCEL_KB)
+        return
+    note = ""
+    if got.get("code") and q1("SELECT 1 FROM posts WHERE lower(code)=lower(?) AND id!=? AND status!='deleted'",
+                              got["code"], pid):
+        note = f"\n(کد «{esc(got['code'])}» قبلاً برای پست دیگری بود؛ عوض نشد.)"
+        got.pop("code")
+    for k, v in got.items():
+        ex(f"UPDATE posts SET {k}=? WHERE id=?", v, pid)
+    await refresh_post(bot, pid)
+    await state.clear()
+    p = q1("SELECT * FROM posts WHERE id=?", pid)
+    n = q1("SELECT COUNT(*) c FROM songs WHERE post_id=?", pid)["c"]
+    await m.answer("✅ کپشن پست به‌روز شد.\n" + meta_summary(dict(p)) + note, reply_markup=quick_after_kb(pid, n))
 
 
 @admin.callback_query(F.data.startswith("pq:"))
