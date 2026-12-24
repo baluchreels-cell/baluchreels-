@@ -2879,7 +2879,7 @@ async def _ff_stderr(ff, *args):
 
 
 async def probe_info(ff, src):
-    _, err = await _ff_stderr(ff, "-i", src)
+    _, err = await _ff_stderr(ff, "-hide_banner", "-i", src)
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
     dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
     a = re.search(r"Audio:[^\n]*", err)
@@ -2890,36 +2890,82 @@ async def probe_duration(ff, src):
     return (await probe_info(ff, src))[0]
 
 
-async def max_volume(ff, path):
-    """بلندترین سطح صدا بر حسب dB (حدود -91 یعنی سکوت). None اگر خوانده نشد."""
-    _, err = await _ff_stderr(ff, "-i", path, "-af", "volumedetect", "-vn", "-f", "null", "-")
+async def check_output(ff, path):
+    """یک بار ffmpeg: هم طول ویس و هم بلندترین سطح صدا (حدود -91 dB یعنی سکوت)."""
+    _, err = await _ff_stderr(ff, "-hide_banner", "-i", path, "-af", "volumedetect", "-vn", "-f", "null", "-")
+    d = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    dur = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3)) if d else 0
     m = re.search(r"max_volume:\s*(-?[\d.]+|-inf) dB", err)
-    if not m:
-        return None
-    return -99.0 if m.group(1) == "-inf" else float(m.group(1))
+    vol = None if not m else (-99.0 if m.group(1) == "-inf" else float(m.group(1)))
+    return dur, vol
+
+
+async def max_volume(ff, path):
+    return (await check_output(ff, path))[1]
 
 
 def _enc_args(dur, out, fade=True):
     af = ["-af", f"afade=t=in:d=0.4,afade=t=out:st={max(0.0, dur - 0.7):.2f}:d=0.7"] if fade else []
     return ["-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000"] + af + \
-           ["-c:a", "libopus", "-b:a", "128k", "-application", "audio", out]
+           ["-c:a", "libopus", "-b:a", "128k", "-compression_level", "5", "-application", "audio", out]
 
 
 async def run_ffmpeg(ff, src, out, start, dur, mode):
     """mode: fast (جستجوی سریع) | accurate (جستجوی دقیق) | wav (اول رمزگشایی بازه به wav، بعد Opus)."""
+    base = [ff, "-hide_banner", "-nostdin", "-y"]
     if mode == "fast":
-        rc, err = await _ff_stderr(ff, "-y", "-ss", str(start), "-t", str(dur), "-i", src, *_enc_args(dur, out))
+        rc, err = await _ff_stderr(*base, "-ss", str(start), "-t", str(dur), "-i", src, *_enc_args(dur, out))
     elif mode == "accurate":
-        rc, err = await _ff_stderr(ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur), *_enc_args(dur, out))
+        rc, err = await _ff_stderr(*base, "-i", src, "-ss", str(start), "-t", str(dur), *_enc_args(dur, out))
     else:
         wav = out + ".wav"
-        rc, err = await _ff_stderr(ff, "-y", "-i", src, "-ss", str(start), "-t", str(dur),
+        rc, err = await _ff_stderr(*base, "-i", src, "-ss", str(start), "-t", str(dur),
                                    "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "48000", wav)
         if rc == 0 and os.path.exists(wav):
-            rc, err = await _ff_stderr(ff, "-y", "-i", wav, *_enc_args(dur, out, fade=True))
+            rc, err = await _ff_stderr(*base, "-i", wav, *_enc_args(dur, out, fade=True))
             os.remove(wav)
     if rc != 0 or not os.path.exists(out):
         raise RuntimeError(err[-200:] or "ffmpeg ناموفق بود")
+
+
+# آهنگ دانلودشده برای چند برش پشت‌سرهم نگه داشته می‌شود (فقط موقت، حداکثر ۱۵ دقیقه) تا هر بار دوباره دانلود نشود.
+SRC_CACHE = {"fid": None, "dir": None, "path": None, "ts": 0.0}
+
+
+def src_cache_clear():
+    if SRC_CACHE["dir"]:
+        shutil.rmtree(SRC_CACHE["dir"], ignore_errors=True)
+    SRC_CACHE.update(fid=None, dir=None, path=None, ts=0.0)
+
+
+async def get_source(bot, info):
+    now = time.time()
+    asyncio.get_running_loop().call_later(900, src_cache_expire)
+    if SRC_CACHE["fid"] == info["file_id"] and SRC_CACHE["path"] and os.path.exists(SRC_CACHE["path"]) \
+            and now - SRC_CACHE["ts"] < 900:
+        SRC_CACHE["ts"] = now
+        return SRC_CACHE["path"]
+    src_cache_clear()
+    d = tempfile.mkdtemp(prefix="cut_")
+    path = os.path.join(d, "in")
+    want = info.get("size") or 0
+    try:
+        for attempt in (1, 2):
+            await bot.download(info["file_id"], destination=path, timeout=180)
+            if not want or os.path.getsize(path) >= want:
+                break
+            if attempt == 2:
+                raise RuntimeError(f"فایل کامل دانلود نشد ({os.path.getsize(path)} از {want} بایت). دوباره امتحان کن.")
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    SRC_CACHE.update(fid=info["file_id"], dir=d, path=path, ts=now)
+    return path
+
+
+def src_cache_expire():
+    if SRC_CACHE["dir"] and time.time() - SRC_CACHE["ts"] >= 890:
+        src_cache_clear()
 
 
 async def cut_to_voice(bot, info, start, end):
@@ -2927,40 +2973,35 @@ async def cut_to_voice(bot, info, start, end):
     if not ff:
         raise RuntimeError("ffmpeg روی هاست نصب نیست (imageio-ffmpeg را به requirements.txt اضافه کنید).")
     dur = end - start
-    with tempfile.TemporaryDirectory() as td:
-        src = os.path.join(td, "in")
-        out = os.path.join(td, "out.ogg")
-        want = info.get("size") or 0
-        for attempt in (1, 2):
-            await bot.download(info["file_id"], destination=src, timeout=180)
-            if not want or os.path.getsize(src) >= want:
-                break
-            if attempt == 2:
-                raise RuntimeError(f"فایل کامل دانلود نشد ({os.path.getsize(src)} از {want} بایت). دوباره امتحان کن.")
-        meta = info.get("duration") or 0
-        probed, stream = await probe_info(ff, src)
-        total = max(meta, probed or 0)
-        problem = range_problem(total or None, start, end)
-        if problem:
-            raise RuntimeError(problem)
-        got, vol, tried = 0, None, []
-        for mode in ("fast", "accurate", "wav"):
-            if os.path.exists(out):
-                os.remove(out)
-            try:
-                await run_ffmpeg(ff, src, out, start, dur, mode)
-            except RuntimeError as e:
-                tried.append(f"{mode}: {str(e)[:60]}")
-                continue
-            got = await probe_duration(ff, out) or 0
-            vol = await max_volume(ff, out)
-            tried.append(f"{mode}: {got:.0f}s, {vol} dB")
-            if got >= dur - 1.5 and (vol is None or vol > -60):
-                break
-        else:
-            raise RuntimeError("صدای معتبری در بازه پیدا نشد.\n" + " | ".join(tried) + f"\nفایل: {stream}")
-        with open(out, "rb") as f:
-            return f.read()
+    src = await get_source(bot, info)
+    meta = info.get("duration") or 0
+    probed, stream = (None, "") if meta else await probe_info(ff, src)   # با طول معلوم، پروب اضافه لازم نیست
+    total = max(meta, probed or 0)
+    problem = range_problem(total or None, start, end)
+    if problem:
+        raise RuntimeError(problem)
+    out = os.path.join(os.path.dirname(src), "out.ogg")
+    got, vol, tried = 0, None, []
+    for mode in ("fast", "accurate", "wav"):
+        if os.path.exists(out):
+            os.remove(out)
+        try:
+            await run_ffmpeg(ff, src, out, start, dur, mode)
+        except RuntimeError as e:
+            tried.append(f"{mode}: {str(e)[:60]}")
+            continue
+        got, vol = await check_output(ff, out)
+        tried.append(f"{mode}: {got:.0f}s, {vol} dB")
+        if got >= dur - 1.5 and (vol is None or vol > -60):
+            break
+    else:
+        if not stream:
+            _, stream = await probe_info(ff, src)
+        raise RuntimeError("صدای معتبری در بازه پیدا نشد.\n" + " | ".join(tried) + f"\nفایل: {stream}")
+    with open(out, "rb") as f:
+        data = f.read()
+    os.remove(out)
+    return data
 
 
 async def run_cut(bot, chat_id, uid, info, start, end):
