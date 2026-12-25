@@ -128,7 +128,8 @@ def migrate():
     """ساخت جدول‌های ناموجود و ستون‌های تازه؛ بعد از بازیابی بکاپ قدیمی هم اجرا می‌شود."""
     db.executescript(SCHEMA_SQL)
     for _alter in ("ALTER TABLE songs ADD COLUMN ai INTEGER", "ALTER TABLE posts ADD COLUMN mode TEXT",
-                   "ALTER TABLE songs ADD COLUMN backed INTEGER DEFAULT 0"):
+                   "ALTER TABLE songs ADD COLUMN backed INTEGER DEFAULT 0",
+                   "ALTER TABLE songs ADD COLUMN mode TEXT"):
         try:
             db.execute(_alter)
         except sqlite3.OperationalError:
@@ -333,12 +334,29 @@ def post_mode(p):
     return m if m in MODES else "both"
 
 
+VMODES = [None, "link", "button", "both"]  # None یعنی مثل تنظیم خود پست
+VMODE_NAMES = {None: "⚙️ مثل پست", "link": "🔗 متن", "button": "🔘 دکمه", "both": "🔗+🔘 هر دو"}
+
+
+def version_entries(p, hide):
+    """[(label, url)] نسخه‌هایی که شکلشان hide نیست؛ شماره‌ی هر نسخه ثابت می‌ماند."""
+    songs = q("SELECT * FROM songs WHERE post_id=? ORDER BY pos,id", p["id"])
+    out = []
+    for i, s_ in enumerate(songs):
+        if (s_["mode"] or post_mode(p)) == hide:
+            continue
+        label = s_["label"]
+        if not label and len(songs) > 1:
+            label = f"نسخه‌ی {ORD[i] if i < len(ORD) else i + 1}"
+        out.append((label, song_url(s_["id"])))
+    return out
+
+
 def post_links(post_id):
     p = q1("SELECT * FROM posts WHERE id=?", post_id)
-    if not p or not p["button_on"] or post_mode(p) == "button":
+    if not p or not p["button_on"]:
         return []
-    return [(s_["label"], song_url(s_["id"])) for s_ in
-            q("SELECT * FROM songs WHERE post_id=? ORDER BY pos,id", post_id)]
+    return version_entries(p, "button")
 
 
 def download_markup(labels_urls, color_idx):
@@ -385,10 +403,9 @@ async def send_media(bot, chat_id, mt, fid, caption, markup=None):
 
 def post_markup(post_id):
     p = q1("SELECT * FROM posts WHERE id=?", post_id)
-    if not p or not p["button_on"] or post_mode(p) == "link":
+    if not p or not p["button_on"]:
         return None
-    songs = q("SELECT * FROM songs WHERE post_id=? ORDER BY pos,id", post_id)
-    return download_markup([(s_["label"], song_url(s_["id"])) for s_ in songs], p["color_idx"] or 0)
+    return download_markup(version_entries(p, "link"), p["color_idx"] or 0)
 
 
 def post_url(post_id):
@@ -1348,14 +1365,28 @@ async def pv_panel(cb: CallbackQuery, state: FSMContext):
     for i, s in enumerate(songs, 1):
         rows.append([B(f"{i}. {s['label'] or 'بدون نام'} ({s['downloads']})", f"pvn:{s['id']}"),
                      B("🏷", f"pvl:{s['id']}", style="primary"), B("🗑", f"pvd:{s['id']}", style="danger")])
+        rows.append([B(f"↳ نسخه {i}: {VMODE_NAMES[s['mode']]}", f"pvm:{s['id']}")])
     rows.append([B("➕ افزودن نسخه", f"pva:{pid}", style="success")])
     rows.append([B("↩️ بازگشت", f"p:post:{pid}")])
-    await show(cb, "🎧 <b>نسخه‌ها</b>\n(🏷 تغییر نام، 🗑 حذف)", kb(*rows))
+    await show(cb, "🎧 <b>نسخه‌ها</b>\n(🏷 تغییر نام، 🗑 حذف، ↳ شکل لینک دانلود)", kb(*rows))
 
 
 @admin.callback_query(F.data.startswith("pvn:"))
 async def pv_noop(cb: CallbackQuery):
     await cb.answer()
+
+
+@admin.callback_query(F.data.startswith("pvm:"))
+async def pv_mode(cb: CallbackQuery, bot: Bot, state: FSMContext):
+    sid = int(cb.data[4:])
+    r = q1("SELECT post_id, mode FROM songs WHERE id=?", sid)
+    if not r:
+        await cb.answer()
+        return
+    nxt = VMODES[(VMODES.index(r["mode"]) + 1) % len(VMODES)]
+    ex("UPDATE songs SET mode=? WHERE id=?", nxt, sid)
+    await refresh_post(bot, r["post_id"])
+    await pv_panel(cb.model_copy(update={"data": f"pv:{r['post_id']}"}), state)
 
 
 @admin.callback_query(F.data.startswith("pvl:"))
